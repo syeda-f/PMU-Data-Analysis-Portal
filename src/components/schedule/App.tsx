@@ -6,7 +6,7 @@ import GradeAnalysis, { createDocxBlob } from "./GradeAnalysis";
 import { collegeProfessors } from "./collegeProfessors";
 import { CCES_MAJORS, ccesCourseCatalog, collegeCodeRules, type CcesMajor } from "./courseCatalogData";
 import { scheduleCourses } from "./scheduleData";
-import { canonicalCourseTitle, canonicalScheduleCode, countCrossListedMerges, findCrossListedGroups, setCrossListedCodeMap, inferRoomCapacity, mergeCrossListedCourses, normalizeCourseTitle, detectScheduleSemester, parseScheduleFile, recalculateConflicts, type Campus, type ConflictType, type ScheduleCourse } from "./scheduleImport";
+import { canonicalCourseTitle, canonicalScheduleCode, unifiedCourseTitle, countCrossListedMerges, findCrossListedGroups, inferRoomCapacity, mergeCrossListedCourses, normalizeCourseTitle, detectScheduleSemester, parseScheduleFile, recalculateConflicts, type Campus, type ConflictType, type ScheduleCourse } from "./scheduleImport";
 import { blockConflictRules, electiveCourseCatalog, unmergedCcesCourseCatalog, type BlockConflictRule } from "./scheduleConstraintData";
 import { prerequisitePairs, type PrerequisitePair } from "./prerequisiteData";
 import {
@@ -139,9 +139,16 @@ function getCourseParts(code: string) {
   return { prefix: match?.[1] ?? "", numeric: match?.[2] ?? "" };
 }
 
-// [CREDIT HOURS] PMU course numbers carry the credit hours in the second digit (GEIT 3331 -> 3, MATH 1422 -> 4).
+// [CREDIT HOURS] Catalog hours when the course is listed there; otherwise the second digit of the course number (GEIT 3331 -> 3).
 // One credit hour is 50 minutes of weekly contact time.
+const catalogCreditHours = new Map<string, number>();
+ccesCourseCatalog.forEach((item) => {
+  // The catalog hours of a lab can carry a decimal (3.4); the whole part is the lecture credit hours.
+  if (item.hours > 0 && !catalogCreditHours.has(item.code)) catalogCreditHours.set(item.code, Math.floor(item.hours));
+});
 function creditHoursForCode(code: string): number | null {
+  const fromCatalog = catalogCreditHours.get(code) ?? catalogCreditHours.get(canonicalScheduleCode(code));
+  if (fromCatalog) return fromCatalog;
   const digits = getCourseParts(code).numeric;
   const credits = digits.length >= 2 ? Number(digits[1]) : NaN;
   return Number.isFinite(credits) && credits > 0 ? credits : null;
@@ -191,7 +198,7 @@ function courseBelongsToCollege(code: string, college: string, title = "") {
 function isCcesCatalogCourse(course: Course) {
   const canonicalTitle = normalizeCourseTitle(canonicalCourseTitle(course.code, course.name));
   return unmergedCcesCourseCatalog.some(
-    (item) => item.code === course.code && normalizeCourseTitle(item.title) === canonicalTitle
+    (item) => item.code === course.code && normalizeCourseTitle(unifiedCourseTitle(item.code, item.title)) === canonicalTitle
   );
 }
 
@@ -708,7 +715,7 @@ function FileImport({
   const inputRef = useRef<HTMLInputElement>(null);
   const [file, setFile] = useState("");
   const [status, setStatus] = useState<"idle" | "loading" | "done" | "error">("idle");
-  const [message, setMessage] = useState(campus ? `${campus} campus · .xlsx` : "Male / Female detected from CAMP CODE (M1 / F1) · .xlsx");
+  const [message, setMessage] = useState(campus ? `${campus} campus · .xlsx or .csv` : "Male / Female detected from CAMP CODE (M1 / F1) · .xlsx or .csv");
   const handleFile = async (selectedFile?: File) => {
     if (!selectedFile) return;
     setStatus("loading");
@@ -729,7 +736,7 @@ function FileImport({
         ref={inputRef}
         className="sr-only"
         type="file"
-        accept=".xlsx,.xls"
+        accept=".xlsx,.xls,.csv"
         onChange={(event) => {
           void handleFile(event.target.files?.[0]);
           event.target.value = "";
@@ -881,17 +888,8 @@ export default function App() {
     catch { /* Storage may be disabled. */ }
   }, [mergeCrossListed, crossListedPreferenceLoaded]);
   // [FILTERS] Toggling merge no longer clears the filters; keepValidSelections below only drops values that stop existing.
-  // Cross-listed code mapping comes from Cross_Listed_Codes.csv on the backend.
-  // The built-in mapping stays as a fallback if the request fails.
-  const [crossListMapVersion, setCrossListMapVersion] = useState(0);
-  useEffect(() => {
-    scheduleApi<Record<string, string>>("/api/cross-listed-codes")
-      .then((map) => {
-        setCrossListedCodeMap(map);
-        setCrossListMapVersion((version) => version + 1);
-      })
-      .catch(() => { /* keep the built-in mapping */ });
-  }, []);
+  // [CROSS-LISTED] The code mapping now lives in the browser (crossListedData.ts); no backend request is needed.
+  const crossListMapVersion = 0;
   const [showFilters, setShowFilters] = useState(true);
   const [showCourseConfig, setShowCourseConfig] = useState(false);
   const [configuredCourses, setConfiguredCourses] = useState<string[]>(() =>
@@ -1041,7 +1039,7 @@ export default function App() {
       analysisCourses.filter((course) => {
         const query = search.trim().toLowerCase();
         const { prefix, numeric } = getCourseParts(course.code);
-        const ccesRows = ccesCourseCatalog.filter((item) => (mergeCrossListed ? canonicalScheduleCode(item.code) : item.code) === course.code);
+        const ccesRows = ccesCourseCatalog.filter((item) => (mergeCrossListed ? canonicalScheduleCode(item.code, item.title, course.semester) : item.code) === course.code);
         const selectedMajors = departments.filter((department): department is CcesMajor =>
           CCES_MAJORS.includes(department as CcesMajor)
         );
@@ -1054,7 +1052,7 @@ export default function App() {
           prefix !== "GEIT";
         const passesConfiguration =
           !ccesSelected ||
-          ((configuredCourses.includes(course.code) || (mergeCrossListed && ccesCourseCatalog.some((item) => canonicalScheduleCode(item.code) === course.code && configuredCourses.includes(item.code)))) &&
+          ((configuredCourses.includes(course.code) || (mergeCrossListed && ccesCourseCatalog.some((item) => canonicalScheduleCode(item.code, item.title, course.semester) === course.code && configuredCourses.includes(item.code)))) &&
             (prefix !== "MATH" || configCategories.MATH) &&
             (prefix !== "GEIT" || configCategories.GEIT) &&
             (!isElective || configCategories.Electives));
@@ -2013,7 +2011,22 @@ export default function App() {
                 </label>
                 <label className="conflict-toggle">
                   <input type="checkbox" checked={mergeCrossListed} onChange={(event) => {
-                    setMergeCrossListed(event.target.checked);
+                    const turningOn = event.target.checked;
+                    // Carry the prefix / code filters across: a selected original code also selects its merged code (and back).
+                    const carry = (selected: string[], pick: "prefix" | "numeric") => {
+                      if (!selected.length) return selected;
+                      const next = new Set(selected);
+                      courses.forEach((course) => {
+                        const original = getCourseParts(course.code)[pick];
+                        const merged = getCourseParts(canonicalScheduleCode(course.code, course.name, course.semester))[pick];
+                        if (turningOn && selected.includes(original)) next.add(merged);
+                        if (!turningOn && selected.includes(merged)) next.add(original);
+                      });
+                      return [...next];
+                    };
+                    setPrefixes((current) => carry(current, "prefix"));
+                    setNumericCodes((current) => carry(current, "numeric"));
+                    setMergeCrossListed(turningOn);
                   }} />
                   <span className="toggle-track"><i></i></span>
                   Merge cross-listed

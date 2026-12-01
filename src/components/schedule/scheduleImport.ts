@@ -3,6 +3,7 @@ import { prerequisitePairs, type PrerequisitePair } from "./prerequisiteData";
 import { ccesCourseCatalog } from "./courseCatalogData";
 import { collegeProfessors } from "./collegeProfessors";
 import { courseNomenclature } from "./nomenclatureData";
+import { crossListedBySemester, crossListedCodes } from "./crossListedData";
 import { blockConflictRules, unmergedCcesCourseCatalog, type BlockConflictRule } from "./scheduleConstraintData";
 
 export type Campus = "Female" | "Male";
@@ -116,18 +117,10 @@ function normalizeCatalogTitle(value: string) {
   return `${prefix}${suffixAliases[suffix] ?? suffix}`;
 }
 
-// Titles come from both the merged and the unmerged catalogs so every code resolves to its official title.
-const catalogTitlesByCode = new Map<string, string[]>();
-[...unmergedCcesCourseCatalog, ...ccesCourseCatalog].forEach((item) => {
-  const titles = catalogTitlesByCode.get(item.code) ?? [];
-  if (!titles.includes(item.title)) catalogTitlesByCode.set(item.code, [...titles, item.title]);
-});
-const professorNames = Object.values(collegeProfessors).flat();
-const professorNamesByNormalizedName = new Map(professorNames.map((name) => [name.trim().toLowerCase(), name]));
-const canonicalProfessorName = (name: string) => professorNamesByNormalizedName.get(name.trim().toLowerCase()) ?? name.trim();
-
 // [NOMENCLATURE] original schedule title -> unified title (from Nomenclature.csv).
 // Keys keep punctuation on purpose: "Computer Science |" and "Computer Science ||" are different courses.
+const ROOM_TYPE_LAB_PATTERN = /\b(lab|laboratory|studio|clinical|practicum|workshop)\b/i;
+const LAB_PATTERN = /\blab(oratory)?\b/i;
 const nomenclatureKey = (title: string) => title.trim().replace(/\s+/g, " ").toLowerCase();
 const unifiedTitleByCodeAndTitle = new Map<string, string>();
 const unifiedTitlesByTitle = new Map<string, Set<string>>();
@@ -148,10 +141,25 @@ export function unifiedCourseTitle(code: string, title: string) {
   return byTitle?.size === 1 ? [...byTitle][0] : title;
 }
 
+// Titles come from both the merged and the unmerged catalogs so every code resolves to its official title.
+const catalogTitlesByCode = new Map<string, string[]>();
+[...unmergedCcesCourseCatalog, ...ccesCourseCatalog].forEach((item) => {
+  const title = unifiedCourseTitle(item.code, item.title);
+  const titles = catalogTitlesByCode.get(item.code) ?? [];
+  if (!titles.includes(title)) catalogTitlesByCode.set(item.code, [...titles, title]);
+});
+const professorNames = Object.values(collegeProfessors).flat();
+const professorNamesByNormalizedName = new Map(professorNames.map((name) => [name.trim().toLowerCase(), name]));
+const canonicalProfessorName = (name: string) => professorNamesByNormalizedName.get(name.trim().toLowerCase()) ?? name.trim();
+
 export function canonicalCourseTitle(code: string, rawTitle: string) {
   const title = unifiedCourseTitle(code, rawTitle);
-  const options = catalogTitlesByCode.get(code);
-  if (!options?.length) return title;
+  const allOptions = catalogTitlesByCode.get(code);
+  if (!allOptions?.length) return title;
+  // [LAB] A lecture and its lab share one code and normalize to the same name, so only compare titles of the same kind.
+  // A lab title must never resolve to the lecture title (that would turn the lab into a lecture).
+  const options = allOptions.filter((option) => LAB_PATTERN.test(option) === LAB_PATTERN.test(title));
+  if (!options.length) return title;
   if (options.length === 1) return options[0];
   const normalized = normalizeCatalogTitle(title);
   return options.find((option) => {
@@ -212,8 +220,17 @@ export function inferRoomCapacity(courses: ScheduleCourse[], course: ScheduleCou
 }
 
 /** Read TERM CODE from the actual workbook rows, never from a filename. */
+// [IMPORT] Schedules can be uploaded as Excel (.xlsx / .xls) or CSV. CSV is read as UTF-8 text so names keep their characters.
+async function readScheduleWorkbook(file: File) {
+  if (/\.csv$/i.test(file.name) || file.type === "text/csv") {
+    const text = (await file.text()).replace(/^\uFEFF/, "");
+    return XLSX.read(text, { type: "string" });
+  }
+  return XLSX.read(await file.arrayBuffer(), { type: "array" });
+}
+
 export async function detectScheduleSemester(file: File): Promise<string> {
-  const workbook = XLSX.read(await file.arrayBuffer(), { type: "array" });
+  const workbook = await readScheduleWorkbook(file);
   const found = new Set<string>();
   for (const sheetName of workbook.SheetNames) {
     const rows = XLSX.utils.sheet_to_json<unknown[]>(workbook.Sheets[sheetName], { header: 1, defval: "" });
@@ -235,7 +252,7 @@ export async function detectScheduleSemester(file: File): Promise<string> {
 }
 
 export async function parseScheduleFile(file: File): Promise<ScheduleCourse[]> {
-  const workbook = XLSX.read(await file.arrayBuffer(), { type: "array" });
+  const workbook = await readScheduleWorkbook(file);
   // Prefer the CCES worksheet when the workbook also includes a university-wide sheet.
   const preferredName = workbook.SheetNames.find((name) => name.trim().toUpperCase() === "CCES");
   const selectedName = preferredName ?? workbook.SheetNames.find((name) => {
@@ -272,7 +289,7 @@ export async function parseScheduleFile(file: File): Promise<ScheduleCourse[]> {
       college: department === "ASSE" ? getAsseCollege(name) : getCollege(department),
       instructor: canonicalProfessorName(String(record.Instructor || "Unassigned")),
       room: String(record.ROOM || "-").trim(),
-      roomType: /\b(lab|laboratory|studio|clinical|practicum|workshop)\b/i.test(name) ? "Lab" as const : "Lecture" as const,
+      roomType: ROOM_TYPE_LAB_PATTERN.test(name) || ROOM_TYPE_LAB_PATTERN.test(sourceName) ? "Lab" as const : "Lecture" as const,
       gender: campusCode.startsWith("F") ? "Female" as const : "Male" as const,
       days,
       startMinute: timing[0],
@@ -307,6 +324,7 @@ export function recalculateConflicts(
   const updated = courses.map((course) => ({
     ...course,
     name: canonicalCourseTitle(course.code, course.name),
+    roomType: ROOM_TYPE_LAB_PATTERN.test(course.name) ? "Lab" as const : course.roomType,
     college: getCourseCollege(course),
     instructor: canonicalProfessorName(course.instructor),
     conflicts: [] as ConflictType[],
@@ -457,8 +475,49 @@ export function setCrossListedCodeMap(map: Record<string, string>) {
   activeCrossListedMap = { ...CROSS_LISTED_CODE_MAP, ...served };
 }
 
-export function canonicalScheduleCode(code: string): string {
-  return activeCrossListedMap[normalizeCode(code)] ?? code;
+// [CROSS-LISTED] Merged code lookup, fully in the browser (data from the two Cross_Listed_Codes CSV files).
+// Order: this semester's rows -> the general rows -> the built-in / served map -> the code itself.
+type CrossListedRow = { merged: string; titleKey: string; semester: string };
+const semesterRowsByCode = new Map<string, CrossListedRow[]>();
+const generalRowsByCode = new Map<string, CrossListedRow[]>();
+crossListedBySemester.forEach(([code, merged, title, semester]) => {
+  const key = normalizeCode(code);
+  semesterRowsByCode.set(key, [...(semesterRowsByCode.get(key) ?? []), { merged, titleKey: normalizeCourseTitle(title), semester }]);
+});
+crossListedCodes.forEach(([code, merged, title]) => {
+  const key = normalizeCode(code);
+  generalRowsByCode.set(key, [...(generalRowsByCode.get(key) ?? []), { merged, titleKey: normalizeCourseTitle(title), semester: "" }]);
+});
+// A code that is listed under different titles with different merged codes (COEN 4393: Cloud Computing vs
+// Special Topics I Machine Learn) can only be resolved by the title.
+const titleSensitiveCodes = new Set<string>();
+[semesterRowsByCode, generalRowsByCode].forEach((rowsByCode) => rowsByCode.forEach((rows, code) => {
+  const mergedByTitle = new Map<string, Set<string>>();
+  rows.forEach((row) => mergedByTitle.set(row.titleKey, (mergedByTitle.get(row.titleKey) ?? new Set<string>()).add(row.merged)));
+  const allMerged = new Set(rows.map((row) => row.merged));
+  if (mergedByTitle.size > 1 && allMerged.size > 1) titleSensitiveCodes.add(code);
+}));
+function pickMergedCode(key: string, rows: CrossListedRow[] | undefined, title?: string) {
+  if (!rows?.length) return undefined;
+  const titleKey = title ? normalizeCourseTitle(title) : "";
+  const matches = titleKey ? rows.filter((row) => row.titleKey === titleKey) : [];
+  if (matches.length) return matches[0].merged;
+  if (titleKey && titleSensitiveCodes.has(key)) return undefined;
+  return rows[0].merged;
+}
+
+export function canonicalScheduleCode(code: string, title?: string, semester?: string): string {
+  const key = normalizeCode(code);
+  if (semester) {
+    // F / S rows apply to that semester; rows without a semester apply to every semester. "M" rows are for
+    // views that combine several semesters, not for one semester's schedule.
+    const rows = (semesterRowsByCode.get(key) ?? []).filter((row) => row.semester === semester || row.semester === "");
+    const fromSemester = pickMergedCode(key, rows, title);
+    if (fromSemester) return fromSemester;
+  }
+  const general = pickMergedCode(key, generalRowsByCode.get(key), title);
+  if (general) return general;
+  return activeCrossListedMap[key] ?? code;
 }
 
 // Original (pre-merge) code of each grouped record, so a group only merges when it really spans different codes.
@@ -467,7 +526,7 @@ const originalCodes = new WeakMap<ScheduleCourse, string>();
 function groupCrossListed(courses: ScheduleCourse[]) {
   const grouped = new Map<string, ScheduleCourse[]>();
   courses.forEach((originalCourse) => {
-    const code = canonicalScheduleCode(originalCourse.code);
+    const code = canonicalScheduleCode(originalCourse.code, originalCourse.name, originalCourse.semester);
     const course = { ...originalCourse, code, name: canonicalCourseTitle(code, originalCourse.name) };
     originalCodes.set(course, originalCourse.code);
     // Same canonical course + campus + title + meeting pattern + room + instructor = one meeting.
