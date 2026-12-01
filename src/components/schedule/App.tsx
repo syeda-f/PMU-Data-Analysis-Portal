@@ -139,6 +139,25 @@ function getCourseParts(code: string) {
   return { prefix: match?.[1] ?? "", numeric: match?.[2] ?? "" };
 }
 
+// [CREDIT HOURS] PMU course numbers carry the credit hours in the second digit (GEIT 3331 -> 3, MATH 1422 -> 4).
+// One credit hour is 50 minutes of weekly contact time.
+function creditHoursForCode(code: string): number | null {
+  const digits = getCourseParts(code).numeric;
+  const credits = digits.length >= 2 ? Number(digits[1]) : NaN;
+  return Number.isFinite(credits) && credits > 0 ? credits : null;
+}
+// Meetings per week that fit the weekly contact time, e.g. 3 credits = 3 x 50 min or 2 x 75 min.
+function meetingsPerWeek(credits: number, durationMinutes: number) {
+  return Math.min(5, Math.max(1, Math.round((credits * 50) / Math.max(durationMinutes, 1))));
+}
+const MEETING_DAY_GROUPS = [
+  ["Sunday", "Tuesday", "Thursday"],
+  ["Monday", "Wednesday"],
+  ["Sunday", "Tuesday"],
+  ["Tuesday", "Thursday"],
+  ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday"],
+];
+
 function getCcesColorPrefix(course: Course) {
   const prefix = getCourseParts(course.code).prefix;
   if (prefix !== "ASSE") return prefix === "CSEC" ? "CYSC" : prefix;
@@ -174,6 +193,15 @@ function isCcesCatalogCourse(course: Course) {
   return unmergedCcesCourseCatalog.some(
     (item) => item.code === course.code && normalizeCourseTitle(item.title) === canonicalTitle
   );
+}
+
+// Department filter = course prefix: ITAP -> only ITAP courses, several departments -> their union.
+// For CCES, ASSE courses count under the major named in their title and CSEC counts as CYSC.
+function departmentMatchesCourse(course: Course, departments: string[], ccesMode: boolean) {
+  if (departments.length === 0) return true;
+  if (!ccesMode) return departments.includes(getCourseParts(course.code).prefix);
+  const department = getCcesColorPrefix(course);
+  return departments.some((selected) => (selected === "CSEC" ? "CYSC" : selected) === department);
 }
 
 function keepValidSelections(current: string[], options: readonly string[]) {
@@ -645,19 +673,42 @@ function CheckboxFilter({
   );
 }
 
+// [ADDED SECTIONS] Sections added in the app are saved per semester in this browser, so a refresh or
+// re-import keeps them and the schedule export includes them unchanged.
+const ADDED_SECTIONS_KEY = "schedule.userAddedSections.v1";
+function readAddedSections(semester: string): ScheduleCourse[] {
+  try {
+    const all = JSON.parse(window.localStorage.getItem(ADDED_SECTIONS_KEY) ?? "{}") as Record<string, ScheduleCourse[]>;
+    const sections = all[semester || "default"];
+    return Array.isArray(sections) ? sections : [];
+  } catch { return []; }
+}
+function writeAddedSections(semester: string, sections: ScheduleCourse[]) {
+  try {
+    const all = JSON.parse(window.localStorage.getItem(ADDED_SECTIONS_KEY) ?? "{}") as Record<string, ScheduleCourse[]>;
+    if (sections.length) all[semester || "default"] = sections;
+    else delete all[semester || "default"];
+    window.localStorage.setItem(ADDED_SECTIONS_KEY, JSON.stringify(all));
+  } catch { /* Storage may be unavailable. */ }
+}
+function withAddedSections(records: ScheduleCourse[], semester: string) {
+  const ids = new Set(records.map((record) => record.id));
+  return [...records, ...readAddedSections(semester).filter((section) => !ids.has(section.id))];
+}
+
 function FileImport({
   label,
   campus,
   onImport,
 }: {
   label: string;
-  campus: Campus;
-  onImport: (file: File, campus: Campus) => Promise<number>;
+  campus?: Campus;
+  onImport: (file: File, campus?: Campus) => Promise<number>;
 }) {
   const inputRef = useRef<HTMLInputElement>(null);
   const [file, setFile] = useState("");
   const [status, setStatus] = useState<"idle" | "loading" | "done" | "error">("idle");
-  const [message, setMessage] = useState(`${campus} campus · .xlsx`);
+  const [message, setMessage] = useState(campus ? `${campus} campus · .xlsx` : "Male / Female detected from CAMP CODE (M1 / F1) · .xlsx");
   const handleFile = async (selectedFile?: File) => {
     if (!selectedFile) return;
     setStatus("loading");
@@ -751,7 +802,8 @@ function CourseCard({
 export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveView>("courses");
   const [courseWorkspaceView, setCourseWorkspaceView] = useState<CourseWorkspaceView>("schedule");
-  const [userAddedSections, setUserAddedSections] = useState(0);
+  const [addedSections, setAddedSections] = useState<ScheduleCourse[]>([]);
+  const userAddedSections = addedSections.length;
   const [courses, setCourses] = useState<ScheduleCourse[]>(() => recalculateConflicts(initialCourses));
   const [exams, setExams] = useState<Exam[]>(initialExams);
   const [scheduleSemesters, setScheduleSemesters] = useState<ScheduleSemesterEntry[]>([]);
@@ -788,7 +840,8 @@ export default function App() {
     scheduleApi<{ records: ScheduleCourse[] }>(`/api/schedules?semester=${encodeURIComponent(scheduleSemester)}`)
       .then(({ records }) => {
         if (loadId !== scheduleLoadId.current) return;
-        setCourses(recalculateConflicts(records));
+        setCourses(recalculateConflicts(withAddedSections(records, scheduleSemester)));
+        setAddedSections(readAddedSections(scheduleSemester));
         setScheduleLoadError("");
         setSelectedCourse(null);
       })
@@ -827,11 +880,7 @@ export default function App() {
     try { window.localStorage.setItem("gradeAnalysis.crossListedMerged", String(mergeCrossListed)); }
     catch { /* Storage may be disabled. */ }
   }, [mergeCrossListed, crossListedPreferenceLoaded]);
-  useEffect(() => {
-    setPrefixes([]);
-    setNumericCodes([]);
-    setCourseNames([]);
-  }, [mergeCrossListed]);
+  // [FILTERS] Toggling merge no longer clears the filters; keepValidSelections below only drops values that stop existing.
   // Cross-listed code mapping comes from Cross_Listed_Codes.csv on the backend.
   // The built-in mapping stays as a fallback if the request fails.
   const [crossListMapVersion, setCrossListMapVersion] = useState(0);
@@ -929,7 +978,7 @@ export default function App() {
     return { total, withConflicts, femaleCount, maleCount, uniqueRooms, totalStudents };
   }, [exams]);
 
-  const handleImport = async (file: File, campus: Campus) => {
+  const handleImport = async (file: File, campus?: Campus) => {
     // A single workbook may contain both M1 and F1 sections.
     const semester = await detectScheduleSemester(file);
     const imported = await parseScheduleFile(file);
@@ -963,11 +1012,12 @@ export default function App() {
       `/api/schedules?semester=${encodeURIComponent(semester)}`
     );
     ++scheduleLoadId.current;
-    setCourses(recalculateConflicts(records));
+    setCourses(recalculateConflicts(withAddedSections(records, semester)));
+    setAddedSections(readAddedSections(semester));
     selectScheduleSemester(semester);
     setSelectedCourse(null);
     setScheduleLoadError("");
-    setCampusTab(campuses.includes(campus) ? campus : campuses[0]);
+    setCampusTab(campus && campuses.includes(campus) ? campus : campuses.length > 1 ? "All" : campuses[0]);
     return imported.length;
   };
 
@@ -983,10 +1033,9 @@ export default function App() {
     () => new Set(selectedElectiveRows.map((item) => item.code)),
     [selectedElectiveRows]
   );
-  const analysisCourses = useMemo(
-    () => mergeCrossListed ? mergeCrossListedCourses(courses) : courses,
-    [courses, mergeCrossListed]
-  );
+  // Same merged list as the Schedule view, so filters, dropdowns and counts always agree
+  // (and it re-merges when the backend code map arrives).
+  const analysisCourses = scheduleViewCourses;
   const filteredCourses = useMemo(
     () =>
       analysisCourses.filter((course) => {
@@ -1175,9 +1224,11 @@ export default function App() {
     const escapeCsv = (value: string | number) => `"${String(value).replace(/"/g, "\"\"")}"`;
     downloadBlob(new Blob([rows.map((row) => row.map(escapeCsv).join(",")).join("\n")], { type: "text/csv;charset=utf-8" }), `${filename}.csv`);
   };
+  // Exports use the semester that is currently loaded (the bundled sample schedule is term 202710).
+  const exportTermCode = scheduleSemester || "202710";
   const createScheduleRows = (source: ScheduleCourse[], campus: Campus) =>
     source.filter((course) => course.gender === campus).map((course) => ({
-      "TERM CODE": "202710",
+      "TERM CODE": exportTermCode,
       CRN: course.id,
       "CAMP CODE": campus === "Female" ? "F1" : "M1",
       "COURSE CODE": course.code,
@@ -1201,7 +1252,7 @@ export default function App() {
     const rows = createScheduleRows(courses, campus);
     const workbook = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(workbook, XLSX.utils.json_to_sheet(rows), `${campus} Schedule`);
-    XLSX.writeFileXLSX(workbook, `Course_202710_${campus === "Female" ? "F1" : "M1"}_updated.xlsx`);
+    XLSX.writeFileXLSX(workbook, `Course_${exportTermCode}_${campus === "Female" ? "F1" : "M1"}_updated.xlsx`);
   };
   const exportMergedSchedules = () => {
     const mergedCourses = mergeCrossListedCourses(courses);
@@ -1213,7 +1264,7 @@ export default function App() {
         `${campus} Merged`
       );
     });
-    XLSX.writeFileXLSX(workbook, "Course_202710_Merged_Schedules.xlsx");
+    XLSX.writeFileXLSX(workbook, `Course_${exportTermCode}_Merged_Schedules.xlsx`);
   };
 
   const slotCourses = (slot: number) =>
@@ -1277,6 +1328,21 @@ export default function App() {
           (!colleges.includes("CCES") || isCcesCatalogCourse(course) || selectedElectiveCodes.has(course.code))
       ),
     [analysisCourses, campusTab, colleges, selectedElectiveCodes]
+  );
+  // The Department list itself always uses the full pool. Every other dropdown is narrowed
+  // to the selected departments, then further to the selected prefixes / codes.
+  const departmentScopedPool = useMemo(() => {
+    if (departments.length === 0) return courseOptionPool;
+    const ccesMode = colleges.includes("CCES") || departments.some((department) => CCES_MAJORS.includes(department as CcesMajor));
+    return courseOptionPool.filter((course) => departmentMatchesCourse(course, departments, ccesMode));
+  }, [courseOptionPool, departments, colleges]);
+  const refinedPool = useMemo(
+    () => departmentScopedPool.filter((course) => {
+      const { prefix, numeric } = getCourseParts(course.code);
+      return (prefixes.length === 0 || prefixes.includes(prefix)) &&
+        (numericCodes.length === 0 || numericCodes.includes(numeric));
+    }),
+    [departmentScopedPool, prefixes, numericCodes]
   );
   const courseDepartments = useMemo(
     () => colleges.includes("CCES")
@@ -1416,6 +1482,12 @@ export default function App() {
         .flatMap((course) => course.days.map((day) => [`${day}:${course.startMinute}:${course.endMinute}`, { day, startMinute: course.startMinute, endMinute: course.endMinute }]))
     ).values()];
     const recommendations: SectionRecommendation[] = [];
+    // Prefer meeting slots whose length fits the course's credit hours (e.g. 3 credits -> 50 or 75 minutes).
+    const credits = creditHoursForCode(recommendationCourseCode);
+    const fitsCredits = (pattern: { startMinute: number; endMinute: number }) =>
+      credits === null || [1, 2, 3].some((meetings) => Math.abs(pattern.endMinute - pattern.startMinute - (credits * 50) / meetings) <= 15);
+    const creditPatterns = patterns.filter(fitsCredits);
+    const activePatterns = creditPatterns.length ? creditPatterns : patterns;
 
     campuses.forEach((campus) => {
       const rooms = [...new Set(courses.filter((course) => course.gender === campus && course.roomType === recommendType && course.room !== "-").map((course) => course.room))]
@@ -1425,7 +1497,7 @@ export default function App() {
         }))
         .filter((room) => room.capacity > 0);
 
-      patterns.forEach((pattern) => {
+      activePatterns.forEach((pattern) => {
         rooms.forEach(({ room, capacity }) => {
           instructors.forEach((instructor) => {
             const overlaps = courses.some((course) =>
@@ -1458,6 +1530,14 @@ export default function App() {
     return recommendations.sort((a, b) => a.score - b.score || a.startMinute - b.startMinute).slice(0, 5);
   }, [courses, recommendCampus, recommendInstructor, recommendType, recommendationCourseCode, recommendationCourseRecords]);
 
+  const clearAddedSections = () => {
+    if (!window.confirm(`Remove ${addedSections.length} added section(s) from this semester?`)) return;
+    const removed = new Set(addedSections.map((section) => section.id));
+    writeAddedSections(scheduleSemester, []);
+    setAddedSections([]);
+    setCourses((current) => recalculateConflicts(current.filter((course) => !removed.has(course.id)), "F", { blockRules: editableBlockRules, prerequisiteRules: editablePrerequisiteRules }));
+  };
+
   const createRecommendedSection = () => {
     const recommendation = sectionRecommendations[selectedRecommendation];
     if (!recommendation) return;
@@ -1467,6 +1547,20 @@ export default function App() {
       .filter(Number.isFinite);
     const nextSection = String(currentNumbers.length ? Math.max(...currentNumbers) + 1 : recommendation.campus === "Female" ? 201 : 101);
     const capacity = Math.max(recommendation.course.maxEnrollment, Math.min(recommendation.roomCapacity, 40));
+    // Give the section its full weekly contact time (credit hours x 50 min) on days where the room and instructor are free.
+    const credits = creditHoursForCode(recommendation.course.code);
+    const meetings = credits === null ? 1 : meetingsPerWeek(credits, recommendation.endMinute - recommendation.startMinute);
+    const dayIsFree = (day: string) => !courses.some((course) =>
+      course.gender === recommendation.campus &&
+      course.days.includes(day as never) &&
+      recommendation.startMinute < course.endMinute &&
+      recommendation.endMinute > course.startMinute &&
+      (course.room === recommendation.room || course.instructor === recommendation.instructor)
+    );
+    const dayGroup = meetings > 1
+      ? MEETING_DAY_GROUPS.find((group) => group.length === meetings && group.includes(recommendation.day) && group.every(dayIsFree))
+      : undefined;
+    const sectionDays = dayGroup ?? [recommendation.day];
     const newCourse: ScheduleCourse = {
       ...recommendation.course,
       id: `NEW-${Date.now()}`,
@@ -1474,7 +1568,7 @@ export default function App() {
       instructor: recommendation.instructor,
       room: recommendation.room,
       gender: recommendation.campus,
-      days: [recommendation.day],
+      days: sectionDays,
       startMinute: recommendation.startMinute,
       endMinute: recommendation.endMinute,
       maxEnrollment: capacity,
@@ -1484,7 +1578,9 @@ export default function App() {
       conflicts: [],
     };
     setCourses((current) => recalculateConflicts([...current, newCourse], "F", { blockRules: editableBlockRules, prerequisiteRules: editablePrerequisiteRules }));
-    setUserAddedSections((count) => count + 1);
+    const nextAdded = [...addedSections, newCourse];
+    setAddedSections(nextAdded);
+    writeAddedSections(scheduleSemester, nextAdded);
     setCourseWorkspaceView("schedule");
   };
 
@@ -1672,8 +1768,8 @@ export default function App() {
               </div>
               {scheduleLoadError && <p role="alert" style={{ color: "#b45309", margin: "6px 0" }}>Schedule storage: {scheduleLoadError}</p>}
               <div className="import-actions">
-                <FileImport label="Male schedule" campus="Male" onImport={handleImport} />
-                <FileImport label="Female schedule" campus="Female" onImport={handleImport} />
+                <FileImport label="Import schedule" onImport={handleImport} />
+                <button className="import-button export-schedule-button" disabled={!userAddedSections} onClick={clearAddedSections}><span className="import-icon"><Icon name="fileText" size={15} /></span><span><strong>Clear added sections</strong><small>{userAddedSections ? `${userAddedSections} saved in this browser` : "No added sections"}</small></span></button>
                 <button className="import-button export-schedule-button" disabled={!userAddedSections} onClick={() => exportCampusSchedule("Male")}><span className="import-icon"><Icon name="fileText" size={15} /></span><span><strong>Export male schedule</strong><small>{userAddedSections ? "Includes user-added sections" : "Add a section to enable"}</small></span></button>
                 <button className="import-button export-schedule-button" disabled={!userAddedSections} onClick={() => exportCampusSchedule("Female")}><span className="import-icon"><Icon name="fileText" size={15} /></span><span><strong>Export female schedule</strong><small>{userAddedSections ? "Includes user-added sections" : "Add a section to enable"}</small></span></button>
                 <button className="import-button export-schedule-button" onClick={exportMergedSchedules}><span className="import-icon"><Icon name="fileText" size={15} /></span><span><strong>Export merged schedules</strong><small>Male and female merged sheets</small></span></button>
@@ -2594,7 +2690,7 @@ export default function App() {
             </div>
             <div className="recommendation-title">
               <strong>Recommended sections</strong>
-              <span>{sectionRecommendations.length} conflict-free {sectionRecommendations.length === 1 ? "match" : "matches"}</span>
+              <span>{creditHoursForCode(recommendationCourseCode) ? `${creditHoursForCode(recommendationCourseCode)} credit hours · ` : ""}{sectionRecommendations.length} conflict-free {sectionRecommendations.length === 1 ? "match" : "matches"}</span>
             </div>
             {!recommendationCourseCode && <div className="recommendation-empty"><Icon name="spark" size={17} /><strong>Select a course</strong><span>Recommendations will appear here automatically.</span></div>}
             {recommendationCourseCode && sectionRecommendations.length === 0 && <div className="recommendation-empty"><Icon name="warning" size={17} /><strong>No conflict-free matches</strong><span>Try another campus, instructor, or section type.</span></div>}

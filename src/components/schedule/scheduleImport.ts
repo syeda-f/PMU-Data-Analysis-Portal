@@ -2,6 +2,7 @@ import * as XLSX from "xlsx";
 import { prerequisitePairs, type PrerequisitePair } from "./prerequisiteData";
 import { ccesCourseCatalog } from "./courseCatalogData";
 import { collegeProfessors } from "./collegeProfessors";
+import { courseNomenclature } from "./nomenclatureData";
 import { blockConflictRules, unmergedCcesCourseCatalog, type BlockConflictRule } from "./scheduleConstraintData";
 
 export type Campus = "Female" | "Male";
@@ -105,21 +106,17 @@ export function normalizeCourseTitle(value: string) {
     .replace(/[^a-z0-9]/g, "");
 }
 
+// "Learning Outcome Assessment III" has one title per major (CS, IT, SE, AI, COE); treat the suffixes as the same codes.
 function normalizeCatalogTitle(value: string) {
   const normalized = normalizeCourseTitle(value);
   const prefix = "learningoutcomeassessmentiii";
   if (!normalized.startsWith(prefix)) return normalized;
-  const suffixAliases: Record<string, string> = {
-    ai: "aint",
-    coe: "coen",
-    cs: "cosc",
-    it: "itap",
-    se: "soen",
-  };
+  const suffixAliases: Record<string, string> = { ai: "aint", coe: "coen", cs: "cosc", it: "itap", se: "soen" };
   const suffix = normalized.slice(prefix.length);
   return `${prefix}${suffixAliases[suffix] ?? suffix}`;
 }
 
+// Titles come from both the merged and the unmerged catalogs so every code resolves to its official title.
 const catalogTitlesByCode = new Map<string, string[]>();
 [...unmergedCcesCourseCatalog, ...ccesCourseCatalog].forEach((item) => {
   const titles = catalogTitlesByCode.get(item.code) ?? [];
@@ -129,7 +126,30 @@ const professorNames = Object.values(collegeProfessors).flat();
 const professorNamesByNormalizedName = new Map(professorNames.map((name) => [name.trim().toLowerCase(), name]));
 const canonicalProfessorName = (name: string) => professorNamesByNormalizedName.get(name.trim().toLowerCase()) ?? name.trim();
 
-export function canonicalCourseTitle(code: string, title: string) {
+// [NOMENCLATURE] original schedule title -> unified title (from Nomenclature.csv).
+// Keys keep punctuation on purpose: "Computer Science |" and "Computer Science ||" are different courses.
+const nomenclatureKey = (title: string) => title.trim().replace(/\s+/g, " ").toLowerCase();
+const unifiedTitleByCodeAndTitle = new Map<string, string>();
+const unifiedTitlesByTitle = new Map<string, Set<string>>();
+courseNomenclature.forEach(([code, original, unified]) => {
+  unifiedTitleByCodeAndTitle.set(`${code.trim().toUpperCase()}|${nomenclatureKey(original)}`, unified);
+  const known = unifiedTitlesByTitle.get(nomenclatureKey(original)) ?? new Set<string>();
+  known.add(unified);
+  unifiedTitlesByTitle.set(nomenclatureKey(original), known);
+});
+
+/** Unified title for a schedule title, or the title unchanged when Nomenclature does not list it. */
+export function unifiedCourseTitle(code: string, title: string) {
+  const key = nomenclatureKey(title);
+  const exact = unifiedTitleByCodeAndTitle.get(`${code.trim().toUpperCase()}|${key}`);
+  if (exact) return exact;
+  // A cross-listed code may carry the title of its sister code; use the title alone when it is unambiguous.
+  const byTitle = unifiedTitlesByTitle.get(key);
+  return byTitle?.size === 1 ? [...byTitle][0] : title;
+}
+
+export function canonicalCourseTitle(code: string, rawTitle: string) {
+  const title = unifiedCourseTitle(code, rawTitle);
   const options = catalogTitlesByCode.get(code);
   if (!options?.length) return title;
   if (options.length === 1) return options[0];
@@ -428,22 +448,30 @@ let activeCrossListedMap: Record<string, string> = CROSS_LISTED_CODE_MAP;
 const normalizeCode = (code: string) => code.trim().toUpperCase().replace(/\s+/g, " ");
 
 export function setCrossListedCodeMap(map: Record<string, string>) {
-  activeCrossListedMap = Object.fromEntries(
-    Object.entries(map).map(([original, final]) => [normalizeCode(original), final])
+  const served = Object.fromEntries(
+    Object.entries(map ?? {})
+      .filter(([original, final]) => typeof original === "string" && typeof final === "string" && original.trim() && final.trim())
+      .map(([original, final]) => [normalizeCode(original), final.trim()])
   );
+  // Never lose the built-in mapping: an empty or partial response from the server must not switch merging off.
+  activeCrossListedMap = { ...CROSS_LISTED_CODE_MAP, ...served };
 }
 
 export function canonicalScheduleCode(code: string): string {
   return activeCrossListedMap[normalizeCode(code)] ?? code;
 }
 
+// Original (pre-merge) code of each grouped record, so a group only merges when it really spans different codes.
+const originalCodes = new WeakMap<ScheduleCourse, string>();
+
 function groupCrossListed(courses: ScheduleCourse[]) {
   const grouped = new Map<string, ScheduleCourse[]>();
   courses.forEach((originalCourse) => {
     const code = canonicalScheduleCode(originalCourse.code);
     const course = { ...originalCourse, code, name: canonicalCourseTitle(code, originalCourse.name) };
-    // Same canonical course + campus + section + meeting pattern + room + instructor = one meeting.
-    // Title is deliberately not part of the key: the canonical code already identifies the course.
+    originalCodes.set(course, originalCourse.code);
+    // Same canonical course + campus + title + meeting pattern + room + instructor = one meeting.
+    // The section number is NOT part of the key: cross-listed codes usually carry different section numbers.
     const key = [
       code,
       course.gender,
@@ -456,20 +484,26 @@ function groupCrossListed(courses: ScheduleCourse[]) {
     ].join("|");
     grouped.set(key, [...(grouped.get(key) ?? []), course]);
   });
-  return [...grouped.values()].flatMap((records) => {
+  return [...grouped.values()];
+}
+
+const spansSeveralCodes = (records: ScheduleCourse[]) =>
+  new Set(records.map((record) => originalCodes.get(record) ?? record.code)).size > 1;
+
+export function mergeCrossListedCourses(courses: ScheduleCourse[]): ScheduleCourse[] {
+  return groupCrossListed(courses).flatMap((records) => {
     const first = records[0];
-    const normalizedTitle = normalizeCourseTitle(first.name);
-    const mergedCode = CROSS_LISTED_CODES_BY_TITLE[normalizedTitle];
-    if (!mergedCode || new Set(records.map((record) => record.code)).size < 2) return records;
+    // Only meetings listed under different cross-listed codes are merged; anything else stays as-is
+    // (still carrying the canonical code, so filters and display agree).
+    if (records.length === 1 || !spansSeveralCodes(records)) return records;
     const available = records.reduce((sum, record) => sum + record.available, 0);
     return {
       ...first,
       id: records.map((record) => record.id).join(" / "),
-      code: mergedCode,
       maxEnrollment: records.reduce((sum, record) => sum + record.maxEnrollment, 0),
       enrolled: records.reduce((sum, record) => sum + record.enrolled, 0),
       available,
-      status: available > 0 ? "Open" as const : "Closed" as const,
+      status: available > 0 ? ("Open" as const) : ("Closed" as const),
       conflicts: [...new Set(records.flatMap((record) => record.conflicts))],
       conflictDetails: [...new Set(records.flatMap((record) => record.conflictDetails ?? []))],
     };
@@ -478,7 +512,7 @@ function groupCrossListed(courses: ScheduleCourse[]) {
 
 /** Number of merged groups (cross-listed meetings that collapse into one card). */
 export function countCrossListedMerges(courses: ScheduleCourse[]) {
-  return groupCrossListed(courses).filter((records) => records.length > 1).length;
+  return groupCrossListed(courses).filter((records) => records.length > 1 && spansSeveralCodes(records)).length;
 }
 
 export function findCrossListedGroups(courses: ScheduleCourse[]): CrossListedGroup[] {
