@@ -12,8 +12,12 @@ from tempfile import TemporaryDirectory
 import pandas as pd
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 
 from backend.schedule_etl import run as run_schedule_etl, load_mapping
+from backend.schedule_etl import (
+    CrossListedMap, ScheduleImportError, load_nomenclature, merge_cross_listed, parse_schedule_upload,
+)
 from backend.grades_etl import parse_grade_source, rebuild_grade_views, SOURCE_NAMES
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -333,8 +337,24 @@ def list_schedule_semesters():
     ]}
 
 
+@app.delete("/api/schedules")
+def delete_schedule_semester(semester: str, campus: Optional[str] = None):
+    """Delete the saved sections of a semester (both campuses, or only the given campus)."""
+    campuses = [campus] if campus else ["Male", "Female"]
+    deleted = []
+    for name in campuses:
+        path = _schedule_file(semester, name)
+        if path.exists():
+            path.unlink()
+            deleted.append(name)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="No saved schedule for semester " + semester)
+    return {"semester": semester, "deleted": deleted}
+
+
 @app.get("/api/schedules")
-def get_schedule_semester(semester: str):
+def get_schedule_semester(semester: str, merge: bool = False):
+    """Saved sections of a semester. merge=true returns the cross-listed merged dataset instead of the originals."""
     records = []
     for campus in ("Male", "Female"):
         path = _schedule_file(semester, campus)
@@ -342,7 +362,44 @@ def get_schedule_semester(semester: str):
             records.extend(json.loads(path.read_text(encoding="utf-8")))
     if not records:
         raise HTTPException(status_code=404, detail="No imported schedules for semester " + semester)
-    return {"semester": semester, "records": records}
+    if merge:
+        records = merge_cross_listed(records, _cross_listed_map())
+    return {"semester": semester, "merged": merge, "records": records}
+
+
+def _cross_listed_map():
+    return CrossListedMap(DATA_DIR / "Cross_Listed_Codes.csv", DATA_DIR / "Cross_Listed_Codes_Semesters.csv")
+
+
+@app.post("/api/schedules/process")
+async def process_schedule_upload(file: UploadFile = File(...), replace_existing: bool = Form(False)):
+    """Import a raw schedule file (CSV or XLSX) like the grade import: the backend reads it, unifies the titles
+    with Nomenclature.csv, types labs, validates it and saves the sections per semester and campus.
+
+    When the semester/campus is already saved and replace_existing is false nothing is written and the answer
+    has status "exists", so the app can ask before replacing.
+    """
+    filename = file.filename or "schedule"
+    if not filename.lower().endswith((".csv", ".xlsx", ".xls", ".xlsm")):
+        raise HTTPException(status_code=422, detail="Upload a .csv or .xlsx schedule file")
+    content = await file.read()
+    if not content:
+        raise HTTPException(status_code=422, detail="The file is empty")
+    try:
+        semester, by_campus = parse_schedule_upload(filename, content, load_nomenclature(DATA_DIR / "Nomenclature.csv"))
+    except ScheduleImportError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    existing = [campus for campus in by_campus if _schedule_file(semester, campus).exists()]
+    summary = {"semester": semester, "campuses": sorted(by_campus), "count": sum(len(rows) for rows in by_campus.values())}
+    if existing and not replace_existing:
+        return {"status": "exists", "existing": sorted(existing), **summary}
+    SCHEDULES_DIR.mkdir(parents=True, exist_ok=True)
+    for campus, rows in by_campus.items():
+        path = _schedule_file(semester, campus)
+        temporary = path.with_suffix(".tmp")
+        temporary.write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
+        temporary.replace(path)
+    return {"status": "imported", **summary}
 
 
 @app.post("/api/schedules/import")
@@ -363,3 +420,12 @@ def import_schedule_semester(payload: ScheduleImportPayload, overwrite: bool = F
     temporary.replace(path)
     return {"message": "Schedule imported", "semester": payload.semester,
             "campus": payload.campus, "count": len(payload.records)}
+
+
+@app.get("/api/schedules/file")
+def download_schedule_file(semester: str, campus: str):
+    """Download a saved schedule file (output/schedules/schedule_<term>_<campus>.json) so it can be committed to GitHub."""
+    path = _schedule_file(semester, campus)
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="No saved schedule for " + semester + " " + campus)
+    return FileResponse(path, media_type="application/json", filename=path.name)

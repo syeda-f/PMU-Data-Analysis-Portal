@@ -1,3 +1,6 @@
+import csv
+import io
+import re
 import pandas as pd
 from pathlib import Path
 
@@ -193,3 +196,248 @@ def run(female_file, male_file, nom_file, merge_file):
 
 if __name__ == '__main__':
     run(female_file, male_file, nom_file, merge_file)
+
+
+# ---------------------------------------------------------------------------
+# Schedule upload import (CSV / XLSX): parse -> unify titles (Nomenclature.csv) -> type labs ->
+# validate -> records per semester and campus; plus the cross-listed merge for GET ...&merge=true
+# ---------------------------------------------------------------------------
+DAY_COLUMNS = [("Sunday", "SUN"), ("Monday", "MON"), ("Tuesday", "TUE"), ("Wednesday", "WED"), ("Thursday", "THU")]
+DEPARTMENT_COLLEGES = {
+    "CCES": {"ASSE", "CSEC", "COSC", "GEIT", "ITAP", "SOEN", "COEN", "AINT"},
+    "COBA": {"ACCT", "BUSI", "ECON", "FINA", "HRMT", "MISY", "MKDM"},
+    "COE": {"GEEN", "MEEN", "EEEN", "CHEN", "CVEN", "PHYS", "CHEM"},
+    "COAD": {"ARCH", "COAD", "GDES", "IDES", "FURS", "SUST"},
+    "CSHS": {"BIOL", "PSYC", "PHED", "SYST"},
+}
+LAB_WORDS = re.compile(r"\b(lab|laboratory|studio|clinical|practicum|workshop)\b", re.IGNORECASE)
+
+
+class ScheduleImportError(ValueError):
+    pass
+
+
+# ---------------------------------------------------------------- titles and codes
+def title_key(title) -> str:
+    return re.sub(r"\s+", " ", str(title).strip()).lower()
+
+
+def normalize_course_title(value) -> str:
+    """Same comparison key as the frontend: lower case, no 'lab', common abbreviations expanded."""
+    text = str(value).lower()
+    text = re.sub(r"\blab(oratory)?\b", "", text)
+    text = re.sub(r"\barch\b", "architecture", text)
+    text = re.sub(r"\bdiff\b", "differential", text)
+    text = re.sub(r"\beng'?g\b", "engineering", text)
+    text = re.sub(r"\bassu\b", "assurance", text)
+    text = re.sub(r"\basse\b", "assessment", text)
+    text = text.replace("&", "and")
+    return re.sub(r"[^a-z0-9]", "", text)
+
+
+def normalize_code(code) -> str:
+    return re.sub(r"\s+", " ", str(code).strip().upper())
+
+
+def load_nomenclature(path):
+    """-> (code + original title -> unified title, original title -> unified title when unambiguous)."""
+    if not path or not Path(path).is_file():
+        return {}, {}
+    frame = pd.read_csv(path, dtype=str, keep_default_na=False).apply(lambda col: col.str.strip())
+    by_code, by_title = {}, {}
+    for code, original, unified in zip(frame["course_code"], frame["original_course_title"], frame["unified_course_title"]):
+        by_code[(normalize_code(code), title_key(original))] = unified
+        by_title.setdefault(title_key(original), set()).add(unified)
+    return by_code, {key: next(iter(values)) for key, values in by_title.items() if len(values) == 1}
+
+
+def unify_title(code, title, nomenclature):
+    by_code, by_title = nomenclature
+    return by_code.get((normalize_code(code), title_key(title))) or by_title.get(title_key(title)) or title
+
+
+# Used only when the CSV files do not list a code. The Cloud Computing row of Cross_Listed_Codes.csv has COEN 4393,
+# while the schedule and Nomenclature.csv use COEN 4398; correct the CSV and this line is no longer needed.
+FALLBACK_CODES = {"COEN 4398": "ITAP 4315"}
+
+
+class CrossListedMap:
+    """Original code -> merged code. A semester's rows win, then the general rows; titles settle ambiguous codes."""
+
+    def __init__(self, general_path=None, semester_path=None):
+        self.general = {}   # code -> [(merged, title key)]
+        self.semester = {}  # code -> [(merged, title key, semester)]
+        if general_path and Path(general_path).is_file():
+            frame = pd.read_csv(general_path, dtype=str, keep_default_na=False).apply(lambda col: col.str.strip())
+            for _, row in frame.iterrows():
+                final, title = row["final_course_code"], normalize_course_title(row["course_title"])
+                for code in {final, *[row[col] for col in CODE_COLUMNS if col in row and row[col]]}:
+                    self.general.setdefault(normalize_code(code), []).append((final, title))
+        if semester_path and Path(semester_path).is_file():
+            frame = pd.read_csv(semester_path, dtype=str, keep_default_na=False).apply(lambda col: col.str.strip())
+            for _, row in frame.iterrows():
+                self.semester.setdefault(normalize_code(row["course_code"]), []).append(
+                    (row["merged_course_code"], normalize_course_title(row["course_title"]), row["semester"]))
+        self.title_sensitive = set()
+        for rows_by_code in (
+            {code: [(m, t) for m, t, _ in rows] for code, rows in self.semester.items()}, self.general,
+        ):
+            for code, rows in rows_by_code.items():
+                if len({t for _, t in rows}) > 1 and len({m for m, _ in rows}) > 1:
+                    self.title_sensitive.add(code)
+
+    def _pick(self, key, rows, title):
+        if not rows:
+            return None
+        title_k = normalize_course_title(title) if title else ""
+        matches = [merged for merged, row_title in rows if title_k and row_title == title_k]
+        if matches:
+            return matches[0]
+        if title_k and key in self.title_sensitive:
+            return None
+        return rows[0][0]
+
+    def canonical(self, code, title=None, semester=None):
+        key = normalize_code(code)
+        if semester:
+            rows = [(m, t) for m, t, s in self.semester.get(key, []) if s in (semester, "")]
+            picked = self._pick(key, rows, title)
+            if picked:
+                return picked
+        return self._pick(key, self.general.get(key), title) or FALLBACK_CODES.get(key) or code
+
+
+# ---------------------------------------------------------------- reading files
+def _rows_from_upload(filename: str, content: bytes):
+    """-> list of row lists from a CSV or the right worksheet of an Excel workbook."""
+    if filename.lower().endswith(".csv"):
+        text = content.decode("utf-8-sig", errors="replace")
+        return [list(row) for row in csv.reader(io.StringIO(text))]
+    try:
+        sheets = pd.read_excel(io.BytesIO(content), sheet_name=None, header=None, dtype=str, keep_default_na=False)
+    except Exception as exc:
+        raise ScheduleImportError(f"Could not read {filename}: {exc}") from exc
+
+    def has_header(frame):
+        return any(str(cell).strip().upper() == "COURSE CODE" for row in frame.values.tolist() for cell in row)
+
+    preferred = [name for name in sheets if str(name).strip().upper() == "CCES"]
+    chosen = preferred[0] if preferred else next((name for name, frame in sheets.items() if has_header(frame)), None)
+    if chosen is None:
+        raise ScheduleImportError("No worksheet with a COURSE CODE header was found.")
+    return sheets[chosen].values.tolist()
+
+
+def _number(value) -> float:
+    try:
+        number = float(str(value).strip())
+        return number if number == number else 0
+    except ValueError:
+        return 0
+
+
+def _identifier(value) -> str:
+    text = str(value if value is not None else "").strip()
+    try:
+        return str(int(float(text)))
+    except ValueError:
+        return text
+
+
+def _times(value):
+    match = re.fullmatch(r"(\d{4}) - (\d{4})", str(value or "").strip())
+    if not match:
+        return None
+    minutes = lambda t: int(t[:2]) * 60 + int(t[2:])
+    return minutes(match.group(1)), minutes(match.group(2))
+
+
+def parse_schedule_upload(filename: str, content: bytes, nomenclature):
+    """-> (term code, {"Male": [records], "Female": [records]}). Records match what the app displays."""
+    rows = _rows_from_upload(filename, content)
+    header_index = next((i for i, row in enumerate(rows) if any(str(c).strip() == "COURSE CODE" for c in row)), None)
+    if header_index is None:
+        raise ScheduleImportError(f"No COURSE CODE header found in {filename}.")
+    headers = [str(c).strip() for c in rows[header_index]]
+    terms, by_campus = set(), {}
+    for raw in rows[header_index + 1:]:
+        row = {headers[i]: (raw[i] if i < len(raw) else "") for i in range(len(headers))}
+        if not any(str(v).strip() for v in raw):
+            continue
+        term = re.sub(r"\.0$", "", str(row.get("TERM CODE", "")).strip())
+        if term and term.upper() != "TERM CODE":
+            if not re.fullmatch(r"\d{6}", term):
+                raise ScheduleImportError(f"Invalid TERM CODE in {filename}: {term}")
+            terms.add(term)
+        code = str(row.get("COURSE CODE", "")).strip()
+        timing = _times(row.get("ATIMING"))
+        days = [day for day, column in DAY_COLUMNS if str(row.get(column, "")).strip()]
+        if not code or not timing or not days:
+            continue
+        source_name = str(row.get("COURSE Title", "")).strip()
+        name = unify_title(code, source_name, nomenclature)
+        department = code.split(" ")[0]
+        college = next((c for c, deps in DEPARTMENT_COLLEGES.items() if department in deps), "Other")
+        available = _number(row.get("AVAIL"))
+        campus = "Female" if str(row.get("CAMP CODE", "")).strip().upper().startswith("F") else "Male"
+        by_campus.setdefault(campus, []).append({
+            "id": _identifier(row.get("CRN")),
+            "code": code,
+            "section": _identifier(row.get("SEQUENCE NUMBER")),
+            "name": name,
+            "college": college,
+            "instructor": str(row.get("Instructor") or "Unassigned").strip() or "Unassigned",
+            "room": str(row.get("ROOM") or "-").strip(),
+            "roomType": "Lab" if LAB_WORDS.search(name) or LAB_WORDS.search(source_name) else "Lecture",
+            "gender": campus,
+            "days": days,
+            "startMinute": timing[0],
+            "endMinute": timing[1],
+            "maxEnrollment": int(_number(row.get("MAX_ENRL"))),
+            "enrolled": int(_number(row.get("ENRL"))),
+            "available": int(available),
+            "status": "Open" if available > 0 else "Closed",
+            "session": str(row.get("SESSION_CODE") or "D").strip() or "D",
+            "semester": "S" if term.endswith("20") else "F",
+            "conflicts": [],
+            "conflictDetails": [],
+        })
+    if len(terms) != 1:
+        raise ScheduleImportError(
+            f"Multiple semester codes found in {filename}: {', '.join(sorted(terms))}" if terms else f"No TERM CODE found in {filename}.")
+    if not by_campus:
+        raise ScheduleImportError("No scheduled course rows were found in this file.")
+    return terms.pop(), by_campus
+
+
+# ---------------------------------------------------------------- merging
+def merge_cross_listed(records, cross_listed: CrossListedMap):
+    """Meetings of the same course, campus, title, days, times, room and instructor listed under different
+    cross-listed codes become one record: enrollment and seats are added up, the merged code is used.
+    The section number is deliberately not part of the key."""
+    groups = {}
+    for original in records:
+        code = cross_listed.canonical(original["code"], original["name"], original.get("semester"))
+        record = {**original, "code": code}
+        key = (code, record["gender"], normalize_course_title(record["name"]), ",".join(sorted(record["days"])),
+               record["startMinute"], record["endMinute"], record["room"], record["instructor"])
+        groups.setdefault(key, []).append((original["code"], record))
+    merged = []
+    for members in groups.values():
+        originals = {code for code, _ in members}
+        rows = [record for _, record in members]
+        if len(rows) == 1 or len(originals) < 2:
+            merged.extend(rows)
+            continue
+        available = sum(r["available"] for r in rows)
+        merged.append({
+            **rows[0],
+            "id": " / ".join(str(r["id"]) for r in rows),
+            "maxEnrollment": sum(r["maxEnrollment"] for r in rows),
+            "enrolled": sum(r["enrolled"] for r in rows),
+            "available": available,
+            "status": "Open" if available > 0 else "Closed",
+            "conflicts": sorted({c for r in rows for c in r.get("conflicts", [])}),
+            "conflictDetails": sorted({c for r in rows for c in r.get("conflictDetails", [])}),
+        })
+    return merged

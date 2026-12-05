@@ -6,7 +6,7 @@ import GradeAnalysis, { createDocxBlob } from "./GradeAnalysis";
 import { collegeProfessors } from "./collegeProfessors";
 import { CCES_MAJORS, ccesCourseCatalog, collegeCodeRules, type CcesMajor } from "./courseCatalogData";
 import { scheduleCourses } from "./scheduleData";
-import { canonicalCourseTitle, canonicalScheduleCode, unifiedCourseTitle, countCrossListedMerges, findCrossListedGroups, inferRoomCapacity, mergeCrossListedCourses, normalizeCourseTitle, detectScheduleSemester, parseScheduleFile, recalculateConflicts, type Campus, type ConflictType, type ScheduleCourse } from "./scheduleImport";
+import { canonicalCourseTitle, canonicalScheduleCode, unifiedCourseTitle, countCrossListedMerges, findCrossListedGroups, inferRoomCapacity, mergeCrossListedCourses, normalizeCourseTitle, recalculateConflicts, type Campus, type ConflictType, type ScheduleCourse } from "./scheduleImport";
 import { blockConflictRules, electiveCourseCatalog, unmergedCcesCourseCatalog, type BlockConflictRule } from "./scheduleConstraintData";
 import { prerequisitePairs, type PrerequisitePair } from "./prerequisiteData";
 import {
@@ -817,6 +817,8 @@ export default function App() {
   const [scheduleSemester, setScheduleSemester] = useState<string>("");
   const [scheduleLoadError, setScheduleLoadError] = useState("");
   const scheduleLoadId = useRef(0);
+  const [serverMerged, setServerMerged] = useState<ScheduleCourse[] | null>(null);
+  const [serverMergedVersion, setServerMergedVersion] = useState(0);
   useEffect(() => {
     try {
       setScheduleSemester(window.localStorage.getItem(SCHEDULE_SEMESTER_KEY) ?? "");
@@ -942,11 +944,24 @@ export default function App() {
     document.documentElement.style.colorScheme = theme;
   }, [theme]);
 
+  useEffect(() => {
+    setServerMerged(null);
+    if (!mergeCrossListed || !scheduleSemester) return;
+    let cancelled = false;
+    scheduleApi<{ records: ScheduleCourse[] }>(`/api/schedules?semester=${encodeURIComponent(scheduleSemester)}&merge=true`)
+      .then(({ records }) => { if (!cancelled) setServerMerged(records); })
+      .catch(() => { /* keep the in-browser merge */ });
+    return () => { cancelled = true; };
+  }, [mergeCrossListed, scheduleSemester, serverMergedVersion]);
+
   // Normalize cross-listed records before applying filters or building dropdown options.
-  const scheduleViewCourses = useMemo(
-    () => mergeCrossListed ? mergeCrossListedCourses(courses) : courses,
-    [courses, mergeCrossListed, crossListMapVersion]
-  );
+  // The backend does the merge (same rules as before); the in-browser merge is only the fallback
+  // while it loads or if the backend is unreachable.
+  const scheduleViewCourses = useMemo(() => {
+    if (!mergeCrossListed) return courses;
+    if (serverMerged) return recalculateConflicts([...serverMerged, ...addedSections.filter((section) => !serverMerged.some((record) => record.id === section.id))]);
+    return mergeCrossListedCourses(courses);
+  }, [courses, mergeCrossListed, serverMerged, addedSections, crossListMapVersion]);
   const crossListedMergeCount = useMemo(
     () => countCrossListedMerges(courses.filter((course) => campusTab === "All" || course.gender === campusTab)),
     [courses, campusTab, crossListMapVersion]
@@ -976,33 +991,39 @@ export default function App() {
     return { total, withConflicts, femaleCount, maleCount, uniqueRooms, totalStudents };
   }, [exams]);
 
+  const deleteScheduleSemester = async () => {
+    if (!scheduleSemester) return;
+    if (!window.confirm(`Delete all saved data for semester ${scheduleSemester}? You can import it again afterwards.`)) return;
+    await scheduleApi(`/api/schedules?semester=${encodeURIComponent(scheduleSemester)}`, { method: "DELETE" });
+    const { semesters } = await scheduleApi<{ semesters: ScheduleSemesterEntry[] }>("/api/schedules/semesters");
+    ++scheduleLoadId.current;
+    setScheduleSemesters(semesters);
+    const next = semesters[0]?.semester ?? "";
+    setScheduleSemester(next);
+    window.localStorage.setItem(SCHEDULE_SEMESTER_KEY, next);
+    if (!next) { setCourses([]); setAddedSections([]); setSelectedCourse(null); }
+  };
+
   const handleImport = async (file: File, campus?: Campus) => {
-    // A single workbook may contain both M1 and F1 sections.
-    const semester = await detectScheduleSemester(file);
-    const imported = await parseScheduleFile(file);
-    const campuses = (["Male", "Female"] as Campus[]).filter((c) =>
-      imported.some((course) => course.gender === c)
-    );
-    if (!campuses.length) throw new Error("No Male or Female sections found in this workbook.");
-
-    // Refresh the saved-campus list to avoid overwriting data after a stale page load.
-    const { semesters: existingSemesters } = await scheduleApi<{ semesters: ScheduleSemesterEntry[] }>("/api/schedules/semesters");
-    const saved = existingSemesters.find((entry) => entry.semester === semester)?.campuses ?? [];
-    const replacing = campuses.filter((c) => saved.includes(c));
-    if (replacing.length && !window.confirm(
-      `Semester ${semester} already contains ${replacing.join(" and ")} campus data. Replace only ${replacing.join(" and ")} for this semester?`
-    )) {
-      throw new Error("Import cancelled; existing schedule preserved.");
+    // The backend reads the raw CSV/XLSX, unifies titles, types labs, validates and saves it.
+    const upload = async (replaceExisting: boolean) => {
+      const body = new FormData();
+      body.append("file", file);
+      body.append("replace_existing", String(replaceExisting));
+      return scheduleApi<{ status: "imported" | "exists"; semester: string; campuses: Campus[]; existing?: Campus[]; count: number }>(
+        "/api/schedules/process",
+        { method: "POST", body }
+      );
+    };
+    let result = await upload(false);
+    if (result.status === "exists") {
+      const replacing = (result.existing ?? []).join(" and ");
+      if (!window.confirm(`Semester ${result.semester} already contains ${replacing} campus data. Replace only ${replacing} for this semester?`)) {
+        throw new Error("Import cancelled; existing schedule preserved.");
+      }
+      result = await upload(true);
     }
-
-    for (const importedCampus of campuses) {
-      const matching = imported.filter((course) => course.gender === importedCampus);
-      await scheduleApi<{ count: number }>(`/api/schedules/import?overwrite=${saved.includes(importedCampus)}`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ semester, campus: importedCampus, records: matching }),
-      });
-    }
+    const { semester, campuses } = result;
     const { semesters } = await scheduleApi<{ semesters: ScheduleSemesterEntry[] }>("/api/schedules/semesters");
     setScheduleSemesters(semesters);
     // Update immediately even when the semester was already selected.
@@ -1012,11 +1033,12 @@ export default function App() {
     ++scheduleLoadId.current;
     setCourses(recalculateConflicts(withAddedSections(records, semester)));
     setAddedSections(readAddedSections(semester));
+    setServerMergedVersion((version) => version + 1);
     selectScheduleSemester(semester);
     setSelectedCourse(null);
     setScheduleLoadError("");
     setCampusTab(campus && campuses.includes(campus) ? campus : campuses.length > 1 ? "All" : campuses[0]);
-    return imported.length;
+    return result.count;
   };
 
   const activeCcesCatalog = mergeCrossListed ? ccesCourseCatalog : unmergedCcesCourseCatalog;
@@ -1767,6 +1789,7 @@ export default function App() {
               {scheduleLoadError && <p role="alert" style={{ color: "#b45309", margin: "6px 0" }}>Schedule storage: {scheduleLoadError}</p>}
               <div className="import-actions">
                 <FileImport label="Import schedule" onImport={handleImport} />
+                <button className="import-button export-schedule-button" disabled={!scheduleSemester} onClick={() => { deleteScheduleSemester().catch((error) => setScheduleLoadError(error instanceof Error ? error.message : "Unable to delete semester")); }}><span className="import-icon"><Icon name="fileText" size={15} /></span><span><strong>Delete semester</strong><small>{scheduleSemester ? `Remove saved ${scheduleSemester}` : "Nothing saved"}</small></span></button>
                 <button className="import-button export-schedule-button" disabled={!userAddedSections} onClick={clearAddedSections}><span className="import-icon"><Icon name="fileText" size={15} /></span><span><strong>Clear added sections</strong><small>{userAddedSections ? `${userAddedSections} saved in this browser` : "No added sections"}</small></span></button>
                 <button className="import-button export-schedule-button" disabled={!userAddedSections} onClick={() => exportCampusSchedule("Male")}><span className="import-icon"><Icon name="fileText" size={15} /></span><span><strong>Export male schedule</strong><small>{userAddedSections ? "Includes user-added sections" : "Add a section to enable"}</small></span></button>
                 <button className="import-button export-schedule-button" disabled={!userAddedSections} onClick={() => exportCampusSchedule("Female")}><span className="import-icon"><Icon name="fileText" size={15} /></span><span><strong>Export female schedule</strong><small>{userAddedSections ? "Includes user-added sections" : "Add a section to enable"}</small></span></button>

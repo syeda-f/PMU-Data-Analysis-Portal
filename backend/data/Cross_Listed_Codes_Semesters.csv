@@ -1,0 +1,109 @@
+merged_course_code,course_code,course_title,semester
+COSC 3351,AINT 3351,Algorithms,S
+COSC 3351,COSC 3351,Algorithms,S
+SOEN 3351,SOEN 3351,Algorithms,F
+COSC 4376,COSC 4376,Bioinformatics,
+ITAP 4315,COEN 4393,Cloud Computing,F
+ITAP 4315,ITAP 4315,Cloud Computing,F
+ITAP 4315,SOEN 4315,Cloud Computing,F
+COSC 4371,COSC 4371,Computer Graphics,M
+COSC 4371,AINT 4371,Computer Graphics,M
+COEN 3361,AINT 3361,Computer Networks,S
+COEN 3361,COEN 3361,Computer Networks,S
+COEN 3361,COSC 3361,Computer Networks,S
+COEN 3361,SOEN 3361,Computer Networks,S
+COEN 3361,AINT 3361,Computer Networks,M
+COEN 3361,COEN 3361,Computer Networks,M
+COEN 3361,COSC 3361,Computer Networks,M
+COEN 3361,SOEN 3361,Computer Networks,M
+AINT 4373,AINT 4373,Computer Vision,F
+AINT 4373,COSC 4373,Computer Vision,F
+COSC 3332,AINT 3332,Discrete Structures and Combinatorial Analysis,F
+COSC 3332,COSC 3332,Discrete Structures and Combinatorial Analysis,F
+SOEN 2332,SOEN 2332,Discrete Structures and Combinatorial Analysis,S
+COSC 3332,AINT 3332,Discrete Structures and Combinatorial Analysis,M
+COSC 3332,COSC 3332,Discrete Structures and Combinatorial Analysis,M
+COSC 3332,SOEN 2332,Discrete Structures and Combinatorial Analysis,M
+COSC 4372,COSC 4372,Distributed Systems in Algorithms,
+ITAP 4371,ITAP 4371,E-Commerce,F
+SOEN 4371,SOEN 4371,E-Commerce,S
+SOEN 4371,ITAP 4371,E-Commerce,M
+SOEN 4371,SOEN 4371,E-Commerce,M
+SOEN 3314,SOEN 3314,Formal Methods in Software Engineering,
+CSEC 3354,AINT 3354,Introduction to Cryptography,S
+CSEC 3354,COSC 3354,Introduction to Cryptography,S
+CSEC 3354,CSEC 3354,Introduction to Cryptography,S
+COSC 3357,COSC 3357,Logic and Formal Verification,
+ITAP 4362,ITAP 4362,Network Administration,
+CSEC 2431,CSEC 2431,Network Management,F
+ITAP 2431,ITAP 2431,Network Management,S
+ITAP 2431,CSEC 2431,Network Management,S
+CSEC 2431,CSEC 2431,Network Management LAB,F
+ITAP 2431,ITAP 2431,Network Management LAB,S
+ITAP 2431,CSEC 2431,Network Management LAB,S
+CSEC 3431,CSEC 3431,Network Security,S
+CSEC 3431,ITAP 3431,Network Security,S
+CSEC 3431,CSEC 3431,Network Security LAB,S
+CSEC 3431,ITAP 3431,Network Security LAB,S
+COSC 4361,AINT 4361,Operating Systems,F
+COSC 4361,COEN 4361,Operating Systems,F
+COSC 4361,COSC 4361,Operating Systems,F
+COSC 4361,CSEC 4361,Operating Systems,F
+COSC 4361,ITAP 4361,Operating Systems,F
+COSC 4361,SOEN 4361,Operating Systems,F
+COSC 4361,AINT 4361,Operating Systems,S
+COSC 4361,COEN 4361,Operating Systems,S
+COSC 4361,COSC 4361,Operating Systems,S
+COSC 4361,CSEC 4361,Operating Systems,S
+COSC 4361,ITAP 4361,Operating Systems,S
+COSC 4361,SOEN 4361,Operating Systems,S
+COSC 4361,AINT 4361,Operating Systems,M
+COSC 4361,COEN 4361,Operating Systems,M
+COSC 4361,COSC 4361,Operating Systems,M
+COSC 4361,CSEC 4361,Operating Systems,M
+COSC 4361,ITAP 4361,Operating Systems,M
+COSC 4361,SOEN 4361,Operating Systems,M
+COSC 4311,COSC 4311,Parallel Computing,
+COSC 4461,COSC 4461,Programming Languages,F
+SOEN 4461,SOEN 4461,Programming Languages,S
+COSC 4461,COSC 4461,Programming Languages,M
+COSC 4461,SOEN 4461,Programming Languages,M
+COSC 4461,COSC 4461,Programming Languages LAB,F
+SOEN 4461,SOEN 4461,Programming Languages LAB,S
+COSC 4461,COSC 4461,Programming Languages LAB,M
+COSC 4461,SOEN 4461,Programming Languages LAB,M
+COSC 4380,COSC 4380,Quantum Information and Computation,
+ITAP 4376,ITAP 4376,Secure E-Commerce,
+SOEN 4313,ITAP 4316,Software Project Management,S
+SOEN 4313,SOEN 4313,Software Project Management,S
+SOEN 4313,ITAP 4316,Software Project Management,M
+SOEN 4313,SOEN 4313,Software Project Management,M
+SOEN 4312,ITAP 3315,Software Testing and Quality Assurance,F
+SOEN 4312,SOEN 4312,Software Testing and Quality Assurance,F
+SOEN 4312,ITAP 3315,Software Testing and Quality Assurance,S
+SOEN 4312,SOEN 4312,Software Testing and Quality Assurance,S
+SOEN 4312,ITAP 3315,Software Testing and Quality Assurance,M
+SOEN 4312,SOEN 4312,Software Testing and Quality Assurance,M
+COSC 4393,COEN 4393,Special Topics I Machine Learn,S
+COSC 4393,COSC 4393,Special Topics I Machine Learn,S
+COSC 4393,ITAP 4393,Special Topics I Machine Learn,S
+ITAP 3411,COSC 3411,Systems Programming,F
+ITAP 3411,ITAP 3411,Systems Programming,F
+ITAP 3411,COSC 3411,Systems Programming,S
+ITAP 3411,ITAP 3411,Systems Programming,S
+ITAP 3411,COSC 3411,Systems Programming LAB,F
+ITAP 3411,ITAP 3411,Systems Programming LAB,F
+ITAP 3411,COSC 3411,Systems Programming LAB,S
+ITAP 3411,ITAP 3411,Systems Programming LAB,S
+SOEN 2312,COSC 2312,Web Programming,S
+SOEN 2312,ITAP 2312,Web Programming,S
+SOEN 2312,SOEN 2312,Web Programming,S
+SOEN 2312,COSC 2312,Web Programming,M
+SOEN 2312,ITAP 2312,Web Programming,M
+SOEN 2312,SOEN 2312,Web Programming,M
+SOEN 2312,COSC 2312,Web Programming LAB,S
+SOEN 2312,ITAP 2312,Web Programming LAB,S
+SOEN 2312,SOEN 2312,Web Programming LAB,S
+SOEN 2312,COSC 2312,Web Programming LAB,M
+SOEN 2312,ITAP 2312,Web Programming LAB,M
+SOEN 2312,SOEN 2312,Web Programming LAB,M
