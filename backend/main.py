@@ -3,8 +3,10 @@ from pydantic import BaseModel
 #FastAPI endpoints for course scheduling and grade distribution analysis.
 #run from the project root: uvicorn backend.main:app --reload
 
+import io
 import json
 import os
+import zipfile
 import re
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -12,7 +14,7 @@ from tempfile import TemporaryDirectory
 import pandas as pd
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 
 from backend.schedule_etl import run as run_schedule_etl, load_mapping
 from backend.schedule_etl import (
@@ -429,3 +431,17 @@ def download_schedule_file(semester: str, campus: str):
     if not path.is_file():
         raise HTTPException(status_code=404, detail="No saved schedule for " + semester + " " + campus)
     return FileResponse(path, media_type="application/json", filename=path.name)
+
+
+@app.get("/api/schedules/archive")
+def download_schedule_archive():
+    """One zip with every saved schedule file. Unzip it into backend/output/schedules/ and commit it to GitHub."""
+    paths = sorted(SCHEDULES_DIR.glob("schedule_*_*.json")) if SCHEDULES_DIR.exists() else []
+    if not paths:
+        raise HTTPException(status_code=404, detail="No saved schedules to download")
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        for path in paths:
+            archive.write(path, path.name)
+    return Response(buffer.getvalue(), media_type="application/zip",
+                    headers={"Content-Disposition": 'attachment; filename="schedules.zip"'})
