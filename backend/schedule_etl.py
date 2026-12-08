@@ -308,6 +308,67 @@ class CrossListedMap:
 
 
 # ---------------------------------------------------------------- reading files
+def _read_strict_xlsx(content: bytes) -> dict:
+    """Minimal .xlsx reader for files pandas/openpyxl cannot open (Strict Open XML). -> {sheet name: frame}."""
+    import zipfile
+    import xml.etree.ElementTree as ET
+
+    def local(tag):
+        return tag.rsplit("}", 1)[-1]
+
+    try:
+        archive = zipfile.ZipFile(io.BytesIO(content))
+        names = set(archive.namelist())
+        strings = []
+        if "xl/sharedStrings.xml" in names:
+            for item in ET.fromstring(archive.read("xl/sharedStrings.xml")):
+                if local(item.tag) == "si":
+                    strings.append("".join(t.text or "" for t in item.iter() if local(t.tag) == "t"))
+        relationships = {}
+        if "xl/_rels/workbook.xml.rels" in names:
+            for rel in ET.fromstring(archive.read("xl/_rels/workbook.xml.rels")):
+                relationships[rel.get("Id")] = rel.get("Target")
+        sheets = {}
+        workbook = ET.fromstring(archive.read("xl/workbook.xml"))
+        for node in workbook.iter():
+            if local(node.tag) != "sheet":
+                continue
+            rid = next((value for key, value in node.attrib.items() if local(key) == "id"), None)
+            target = relationships.get(rid, "")
+            path = target.lstrip("/") if target.startswith("/") else "xl/" + target
+            if path not in names:
+                continue
+            rows = []
+            for row in ET.fromstring(archive.read(path)).iter():
+                if local(row.tag) != "row":
+                    continue
+                values = {}
+                for cell in row:
+                    if local(cell.tag) != "c":
+                        continue
+                    letters = "".join(ch for ch in cell.get("r", "") if ch.isalpha())
+                    column = 0
+                    for ch in letters:
+                        column = column * 26 + ord(ch.upper()) - 64
+                    kind = cell.get("t")
+                    text = ""
+                    for child in cell:
+                        if local(child.tag) == "v":
+                            text = child.text or ""
+                            if kind == "s" and text.isdigit() and int(text) < len(strings):
+                                text = strings[int(text)]
+                        elif local(child.tag) == "is":
+                            text = "".join(t.text or "" for t in child.iter() if local(t.tag) == "t")
+                    values[column - 1] = text
+                if values:
+                    rows.append([values.get(i, "") for i in range(max(values) + 1)])
+            width = max((len(r) for r in rows), default=0)
+            sheets[node.get("name")] = pd.DataFrame([r + [""] * (width - len(r)) for r in rows], dtype=str)
+        return sheets
+    except Exception:
+        return {}
+
+
 def _rows_from_upload(filename: str, content: bytes):
     """-> list of row lists from a CSV or the right worksheet of an Excel workbook."""
     if filename.lower().endswith(".csv"):
@@ -316,7 +377,10 @@ def _rows_from_upload(filename: str, content: bytes):
     try:
         sheets = pd.read_excel(io.BytesIO(content), sheet_name=None, header=None, dtype=str, keep_default_na=False)
     except Exception as exc:
-        raise ScheduleImportError(f"Could not read {filename}: {exc}") from exc
+        # Excel's "Strict Open XML" format is not understood by pandas/openpyxl; read it directly.
+        sheets = _read_strict_xlsx(content)
+        if not sheets:
+            raise ScheduleImportError(f"Could not read {filename}: {exc}") from exc
 
     def has_header(frame):
         return any(str(cell).strip().upper() == "COURSE CODE" for row in frame.values.tolist() for cell in row)
